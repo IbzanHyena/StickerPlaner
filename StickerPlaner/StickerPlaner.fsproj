@@ -10,7 +10,8 @@
     </ItemGroup>
 
     <ItemGroup>
-      <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
+      <PackageReference Include="SixLabors.ImageSharp" Version="4.1.4" />
+      <PackageReference Update="FSharp.Core" Version="11.0.102" />
     </ItemGroup>
 
 </Project>
