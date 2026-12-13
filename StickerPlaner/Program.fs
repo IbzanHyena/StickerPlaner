@@ -3,104 +3,54 @@ open SixLabors.ImageSharp
 open SixLabors.ImageSharp.PixelFormats
 open SixLabors.ImageSharp.Processing
 
-let konst x _ = x
+/// Size of the long side of the output sticker, in pixels.
+[<Literal>]
+let outputSize = 512
 
-let inline scan (im: Image<Rgba32>) outer inner ([<InlineIfLambda>] toXY) ([<InlineIfLambda>] pick) =
-    seq {
-        for a in outer do
-            for b in inner do
-                let x, y = toXY a b
-                if im[x, y].A <> 0uy then yield pick a b
-    }
-    |> Seq.tryHead
-    |> Option.defaultValue 0
+/// The transparent border around the content, as a fraction of the output size (512 / 40 = 12.8px).
+[<Literal>]
+let borderFraction = 1.0 / 40.0
 
-/// The bounding box contains the row and column indexes for the first occupied pixels in each direction. Therefore, it
-/// is important to retain these coordinates when cropping.
-type BoundingBox =
-    { ImageWidth: int
-      ImageHeight: int
-      Left: int
-      Right: int
-      Top: int
-      Bottom: int }
-    static member Create(im: Image<Rgba32>) =
-        let width, height = im.Width, im.Height
+/// Finds the smallest rectangle containing every non-transparent pixel, or None if the image is fully transparent.
+let tryFindContent (im: Image<Rgba32>) : Rectangle option =
+    // work with a bunch of pointers, via ref, so we can pass them into
+    // the ProcessPixelRows lambda
+    let left = ref System.Int32.MaxValue
+    let right = ref -1
+    let top = ref -1
+    let bottom = ref -1
 
-        let xy = fun x y -> x, y
-        let yx = fun y x -> x, y
+    im.ProcessPixelRows(fun accessor ->
+        for y in 0 .. accessor.Height - 1 do
+            let row = accessor.GetRowSpan y
 
-        let left = scan im (seq { 0 .. width - 1 }) (seq { 0 .. height - 1 }) xy konst
+            let mutable first = 0
+            while first < row.Length && row[first].A = 0uy do
+                first <- first + 1
 
-        let right =
-            scan im (seq { width - 1 .. -1 .. 0 }) (seq { 0 .. height - 1 }) xy konst
+            if first < row.Length then
+                let mutable last = row.Length - 1
+                while row[last].A = 0uy do
+                    last <- last - 1
 
-        let top = scan im (seq { 0 .. height - 1 }) (seq { 0 .. width - 1 }) yx konst
+                if top.Value < 0 then top.Value <- y
+                bottom.Value <- y
+                left.Value <- min left.Value first
+                right.Value <- max right.Value last)
 
-        let bottom =
-            scan im (seq { height - 1 .. -1 .. 0 }) (seq { width - 1 .. -1 .. 0 }) yx konst
+    if top.Value < 0 then
+        None
+    else
+        Some(Rectangle(left.Value, top.Value, right.Value - left.Value + 1, bottom.Value - top.Value + 1))
 
-        { ImageWidth = width
-          ImageHeight = height
-          Left = left
-          Right = right
-          Top = top
-          Bottom = bottom }
-
-    member this.Width() = this.Right - this.Left + 1
-    member this.Height() = this.Bottom - this.Top + 1
-    member this.HorizontalMargin() = this.ImageWidth - this.Width()
-    member this.VerticalMargin() = this.ImageHeight - this.Height()
-
-    member this.CropBoundingBox dar =
-        // If the aspect ratio is square, we don't need to do anything
-        // If the aspect ratio is wide, we need to crop vertically to match the horizontal margin
-        // If the aspect ratio is tall, we need to crop horizontally to match the vertical margin
-        // However, we may have added extra margin on one side that goes out of bounds
-        // Therefore, we first need to expand the image canvas to accommodate the new bounding box
-        // Then, we can crop to the new bounding box
-        match dar with
-        | Square ->
-            let margin = (this.HorizontalMargin() + this.VerticalMargin()) / 2
-            let d = max (margin / 2) (this.Height() / 40)
-
-            { this with
-                ImageWidth = this.ImageWidth + d * 2
-                ImageHeight = this.ImageHeight + d * 2
-                Left = d
-                Right = this.ImageWidth - 1 + d
-                Top = d
-                Bottom = this.ImageHeight - 1 + d }
-        | Wide ->
-            let dy = min (this.VerticalMargin() / 2) (this.Height() / 40)
-
-            // Since the padding will expand the canvas in both directions, the new top index should be
-            // top - dy + dy = top. Similarly, the new bottom index should be bottom + dy + dy = bottom + 2 * dy.
-            { this with
-                ImageHeight = this.ImageHeight + dy * 2
-                Bottom = this.Bottom + dy * 2
-                Left = 0
-                Right = this.ImageWidth - 1 }
-        | Tall ->
-            let dx = min (this.HorizontalMargin() / 2) (this.Width() / 40)
-
-            // Ditto
-            { this with
-                ImageWidth = this.ImageWidth + dx * 2
-                Right = this.Right + dx * 2
-                Top = 0
-                Bottom = this.ImageHeight - 1 }
-
-    member this.AsRectangle() =
-        Rectangle(this.Left, this.Top, this.Right - this.Left + 1, this.Bottom - this.Top + 1)
-
-and DesiredAspectRatio =
+type DesiredAspectRatio =
     | Square
     | Wide
     | Tall
-    static member Create(bbox: BoundingBox) =
-        let w = double <| bbox.Width()
-        let h = double <| bbox.Height()
+
+    static member Create(content: Rectangle) =
+        let w = double content.Width
+        let h = double content.Height
         // If vertical size is much greater than horizontal, then tall
         // If horizontal size is much greater than vertical, then wide
         // Otherwise, square
@@ -110,31 +60,52 @@ and DesiredAspectRatio =
 
     member this.ResizeWidth() =
         match this with
-        | Square -> 512
-        | Wide -> 512
+        | Square
+        | Wide -> outputSize
         | Tall -> 0
 
     member this.ResizeHeight() =
         match this with
-        | Square -> 512
+        | Square
+        | Tall -> outputSize
         | Wide -> 0
-        | Tall -> 512
+
+    /// The region of the source image to use as the final sticker (content + border)
+    member this.CropRectangle(content: Rectangle) =
+        let longSide = max content.Width content.Height
+        // After resizing, longSide + 2 * border becomes outputSize. For the border to be borderFraction of the output,
+        // border = (longSide + 2 * border) * borderFraction, i.e. border = longSide * f / (1 - 2f).
+        let border =
+            int (round (double longSide * borderFraction / (1.0 - 2.0 * borderFraction)))
+
+        match this with
+        | Square ->
+            let side = longSide + 2 * border
+            Rectangle(content.X - (side - content.Width) / 2, content.Y - (side - content.Height) / 2, side, side)
+        | Wide
+        | Tall -> Rectangle(content.X - border, content.Y - border, content.Width + 2 * border, content.Height + 2 * border)
 
 let processFile (inputPath: string) (outputPath: string) =
-    let im = Image.Load<Rgba32> inputPath
+    use im = Image.Load<Rgba32> inputPath
 
-    let bb = BoundingBox.Create im
-    let dar = DesiredAspectRatio.Create bb
-    let cropBoundingBox = bb.CropBoundingBox dar
+    match tryFindContent im with
+    | None -> false
+    | Some content ->
+        let dar = DesiredAspectRatio.Create content
+        let crop = dar.CropRectangle content
 
-    im.Mutate (fun ctx ->
-        ctx
-            .Pad(cropBoundingBox.ImageWidth, cropBoundingBox.ImageHeight)
-            .Crop(cropBoundingBox.AsRectangle())
-            .Resize(dar.ResizeWidth(), dar.ResizeHeight())
-        |> ignore<IImageProcessingContext>)
+        // Copy the crop region onto a transparent canvas. Any part of the region outside the source stays transparent,
+        // so no separate padding step is needed.
+        use sticker = new Image<Rgba32>(crop.Width, crop.Height)
 
-    im.Save outputPath
+        sticker.Mutate(fun ctx ->
+            ctx
+                .DrawImage(im, Point(-crop.X, -crop.Y), PixelColorBlendingMode.Normal, PixelAlphaCompositionMode.Src, 1.0f)
+                .Resize(dar.ResizeWidth(), dar.ResizeHeight())
+            |> ignore<IImageProcessingContext>)
+
+        sticker.Save outputPath
+        true
 
 [<EntryPoint>]
 let main argv =
@@ -142,9 +113,9 @@ let main argv =
     |> Array.iter (fun path ->
         let outputDir = Path.Combine(Path.GetDirectoryName(path), "StickerPlaner")
         Directory.CreateDirectory outputDir |> ignore
-        let outputPath =
-            Path.Combine(outputDir, Path.GetFileName(path))
+        let outputPath = Path.Combine(outputDir, Path.GetFileName(path))
 
-        processFile path outputPath)
+        if not (processFile path outputPath) then
+            eprintfn $"Skipping %s{path}: image is fully transparent")
 
     0
