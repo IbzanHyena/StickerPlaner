@@ -140,8 +140,10 @@ let processFile (inputPath: string) (outputPath: string) =
 let main argv =
     argv
     |> Array.iter (fun path ->
+        let outputDir = Path.Combine(Path.GetDirectoryName(path), "StickerPlaner")
+        Directory.CreateDirectory outputDir |> ignore
         let outputPath =
-            Path.Combine(Path.GetDirectoryName(path), "StickerPlaner", Path.GetFileName(path))
+            Path.Combine(outputDir, Path.GetFileName(path))
 
         processFile path outputPath)
 
