@@ -1,4 +1,9 @@
-﻿open System.IO
+﻿// Copyright 2026 Ibzan Hyena
+// This project (and this file) is licensed under the MIT License.
+// See the LICENSE file in the project root, or distributed with this software,
+// for more information.
+
+open System.IO
 open SixLabors.ImageSharp
 open SixLabors.ImageSharp.Formats
 open SixLabors.ImageSharp.Formats.Bmp
